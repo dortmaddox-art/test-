@@ -1,0 +1,717 @@
+// File: src/DarkFantasyGame.jsx
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+
+// ======= Constants =======
+const W = 21; // map width
+const H = 15; // map height
+const DRAGONS = 3;
+const RAIDERS = 5;
+const LOG_SIZE = 8;
+
+const TILES = {
+  PLAIN: ".",
+  FOREST: "F",
+  MOUNTAIN: "M",
+  WATER: "W",
+  KINGDOM: "K",
+};
+
+const TILE_EMOJI = {
+  [TILES.PLAIN]: "·",
+  [TILES.FOREST]: "🌲",
+  [TILES.MOUNTAIN]: "⛰️",
+  [TILES.WATER]: "≈",
+  [TILES.KINGDOM]: "🏰",
+};
+
+const PASSABLE = new Set([TILES.PLAIN, TILES.FOREST, TILES.KINGDOM]);
+
+const DIRS = {
+  Up: { x: 0, y: -1 },
+  Down: { x: 0, y: 1 },
+  Left: { x: -1, y: 0 },
+  Right: { x: 1, y: 0 },
+};
+
+// ======= RNG (seeded) =======
+function mulberry32(a) {
+  return function () {
+    let t = (a += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function randInt(rng, min, max) {
+  return Math.floor(rng() * (max - min + 1)) + min;
+}
+
+// ======= Helpers =======
+function inBounds(x, y) {
+  return x >= 0 && y >= 0 && x < W && y < H;
+}
+
+function manhattan(a, b) {
+  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+}
+
+function chebyshev(a, b) {
+  return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+}
+
+function key(x, y) {
+  return `${x},${y}`;
+}
+
+// ======= Map Generation =======
+function generateMap(rng) {
+  const map = Array.from({ length: H }, () => Array.from({ length: W }, () => TILES.PLAIN));
+
+  // scatter features
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const r = rng();
+      if (r < 0.08) map[y][x] = TILES.WATER;
+      else if (r < 0.2) map[y][x] = TILES.MOUNTAIN;
+      else if (r < 0.38) map[y][x] = TILES.FOREST;
+    }
+  }
+
+  // carve some paths to ensure playability
+  for (let i = 0; i < 120; i++) {
+    let cx = randInt(rng, 0, W - 1);
+    let cy = randInt(rng, 0, H - 1);
+    for (let j = 0; j < 10; j++) {
+      map[cy][cx] = TILES.PLAIN;
+      const d = Object.values(DIRS)[randInt(rng, 0, 3)];
+      cx = Math.min(W - 1, Math.max(0, cx + d.x));
+      cy = Math.min(H - 1, Math.max(0, cy + d.y));
+    }
+  }
+
+  return map;
+}
+
+function randomPassable(rng, map, avoid = []) {
+  const avoidSet = new Set(avoid.map((p) => key(p.x, p.y)));
+  for (let tries = 0; tries < 5000; tries++) {
+    const x = randInt(rng, 0, W - 1);
+    const y = randInt(rng, 0, H - 1);
+    if (!PASSABLE.has(map[y][x])) continue;
+    if (avoidSet.has(key(x, y))) continue;
+    return { x, y };
+  }
+  return { x: 1, y: 1 };
+}
+
+// ======= Entities =======
+let NEXT_ID = 1;
+function newId() {
+  return NEXT_ID++;
+}
+
+function makePlayer(cls) {
+  const base = cls === "Wizard"
+    ? { maxHp: 30, maxMana: 12, atk: 5, magic: 9, symbol: "🧙" }
+    : { maxHp: 40, maxMana: 6, atk: 7, magic: 6, symbol: "🛡️" };
+  return {
+    id: newId(),
+    type: "player",
+    name: cls,
+    ...base,
+    hp: base.maxHp,
+    mana: base.maxMana,
+    x: 0,
+    y: 0,
+    xp: 0,
+    level: 1,
+    facing: { x: 1, y: 0 },
+  };
+}
+
+function makeDragon(x, y) {
+  return { id: newId(), type: "dragon", name: "Ancient Dragon", x, y, hp: 26, maxHp: 26, atk: 7, symbol: "🐉" };
+}
+
+function makeRaider(x, y) {
+  return { id: newId(), type: "raider", name: "Corrupted Knight", x, y, hp: 12, maxHp: 12, atk: 4, symbol: "⚔️" };
+}
+
+// ======= Main Component =======
+export default function DarkFantasyGame() {
+  const [seed, setSeed] = useState(() => Math.floor(Date.now() % 2147483647));
+  const rng = useMemo(() => mulberry32(seed), [seed]);
+  const [klass, setKlass] = useState("Knight");
+  const [map, setMap] = useState(() => generateMap(rng));
+  const [kingdoms, setKingdoms] = useState([]); // positions
+  const [visited, setVisited] = useState(() => new Set());
+  const [entities, setEntities] = useState(new Map());
+  const [playerId, setPlayerId] = useState(null);
+  const [log, setLog] = useState(["The land rots under dragonfire."]);
+  const [turn, setTurn] = useState(1);
+  const [gameOver, setGameOver] = useState(false);
+  const [victory, setVictory] = useState(false);
+  const [showHelp, setShowHelp] = useState(true);
+  const containerRef = useRef(null);
+
+  // build a fresh run
+  useEffect(() => {
+    NEXT_ID = 1; // reset id counter
+    const localRng = mulberry32(seed);
+    const m = generateMap(localRng);
+
+    // place kingdoms
+    const ks = [];
+    for (let i = 0; i < 3; i++) {
+      const pos = randomPassable(localRng, m, ks);
+      m[pos.y][pos.x] = TILES.KINGDOM;
+      ks.push(pos);
+    }
+
+    // place player near first kingdom
+    let pPos = ks[0];
+    for (let tries = 0; tries < 200; tries++) {
+      const cand = randomAround(localRng, m, pPos, 3);
+      if (cand) { pPos = cand; break; }
+    }
+
+    const p = makePlayer(klass);
+    p.x = pPos.x; p.y = pPos.y;
+
+    // place enemies far from player
+    const ens = new Map();
+    ens.set(p.id, p);
+
+    let placed = 0;
+    while (placed < DRAGONS) {
+      const pos = randomPassable(localRng, m);
+      if (manhattan(pos, p) < 10) continue;
+      const d = makeDragon(pos.x, pos.y);
+      ens.set(d.id, d);
+      placed++;
+    }
+    placed = 0;
+    while (placed < RAIDERS) {
+      const pos = randomPassable(localRng, m);
+      if (manhattan(pos, p) < 6) continue;
+      const r = makeRaider(pos.x, pos.y);
+      ens.set(r.id, r);
+      placed++;
+    }
+
+    setMap(m);
+    setKingdoms(ks);
+    setVisited(new Set());
+    setEntities(ens);
+    setPlayerId(p.id);
+    setLog([`A ${klass} arrives near the Kingdom of Gloom.`]);
+    setTurn(1);
+    setGameOver(false);
+    setVictory(false);
+  }, [seed, klass]);
+
+  // focus for key input
+  useEffect(() => {
+    containerRef.current?.focus();
+  }, [playerId]);
+
+  const player = entities.get(playerId);
+
+  function randomAround(rng, map, pos, radius) {
+    for (let i = 0; i < 200; i++) {
+      const dx = randInt(rng, -radius, radius);
+      const dy = randInt(rng, -radius, radius);
+      const x = pos.x + dx, y = pos.y + dy;
+      if (!inBounds(x, y)) continue;
+      if (PASSABLE.has(map[y][x])) return { x, y };
+    }
+    return null;
+  }
+
+  function addLog(line) {
+    setLog((prev) => [line, ...prev].slice(0, LOG_SIZE));
+  }
+
+  function isBlocked(x, y, ignoreId = null) {
+    if (!inBounds(x, y)) return true;
+    if (!PASSABLE.has(map[y][x])) return true;
+    for (const e of entities.values()) {
+      if (e.id !== ignoreId && e.x === x && e.y === y) return true;
+    }
+    return false;
+  }
+
+  function getAt(x, y) {
+    for (const e of entities.values()) if (e.x === x && e.y === y) return e;
+    return null;
+  }
+
+  function setEntity(next) {
+    setEntities((prev) => new Map(prev).set(next.id, next));
+  }
+
+  function removeEntity(id) {
+    setEntities((prev) => {
+      const n = new Map(prev);
+      n.delete(id);
+      return n;
+    });
+  }
+
+  function tryVisitKingdom(px, py) {
+    if (map[py][px] === TILES.KINGDOM) {
+      setVisited((v) => {
+        const n = new Set(v);
+        n.add(key(px, py));
+        return n;
+      });
+      // soft heal to reward exploration
+      if (player) {
+        const healed = Math.min(player.maxHp, player.hp + 3);
+        const refilled = Math.min(player.maxMana, player.mana + 2);
+        setEntity({ ...player, hp: healed, mana: refilled });
+        addLog("The kingdom blesses you.");
+      }
+    }
+  }
+
+  function onKeyDown(e) {
+    if (gameOver || victory) return;
+    const name = e.key;
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(name)) e.preventDefault();
+
+    if (name === "?" || name.toLowerCase() === "h") {
+      setShowHelp((v) => !v);
+      return;
+    }
+
+    if (!player) return;
+
+    const dirMap = {
+      ArrowUp: DIRS.Up,
+      ArrowDown: DIRS.Down,
+      ArrowLeft: DIRS.Left,
+      ArrowRight: DIRS.Right,
+      w: DIRS.Up,
+      s: DIRS.Down,
+      a: DIRS.Left,
+      d: DIRS.Right,
+      W: DIRS.Up,
+      S: DIRS.Down,
+      A: DIRS.Left,
+      D: DIRS.Right,
+    };
+
+    if (dirMap[name]) {
+      actMove(dirMap[name]);
+      return;
+    }
+
+    if (name === " " || name.toLowerCase() === "f") {
+      if (name === " ") {
+        actMelee();
+      } else {
+        actFireball();
+      }
+      return;
+    }
+
+    if (name.toLowerCase() === "r") {
+      actRest();
+      return;
+    }
+  }
+
+  function actMove(dir) {
+    const nx = player.x + dir.x;
+    const ny = player.y + dir.y;
+    const target = getAt(nx, ny);
+
+    if (target && target.type !== "player") {
+      resolveMelee(player, target);
+      enemiesTurn();
+      return;
+    }
+
+    if (!isBlocked(nx, ny, player.id)) {
+      const next = { ...player, x: nx, y: ny, facing: dir };
+      setEntity(next);
+      tryVisitKingdom(nx, ny);
+      setTurn((t) => t + 1);
+      enemiesTurn();
+    } else {
+      // bump
+      setEntity({ ...player, facing: dir });
+    }
+  }
+
+  function actMelee() {
+    const targets = Array.from(entities.values())
+      .filter((e) => e.type !== "player" && chebyshev(e, player) === 1)
+      .sort((a, b) => (a.type === "dragon" ? -1 : 1));
+    if (targets.length === 0) {
+      addLog("You swing at the shadows.");
+      enemiesTurn();
+      return;
+    }
+    resolveMelee(player, targets[0]);
+    enemiesTurn();
+  }
+
+  function actFireball() {
+    if (player.mana < 3) {
+      addLog("Not enough mana.");
+      enemiesTurn();
+      return;
+    }
+
+    const dir = player.facing;
+    let cx = player.x + dir.x;
+    let cy = player.y + dir.y;
+    while (inBounds(cx, cy) && PASSABLE.has(map[cy][cx])) {
+      const hit = getAt(cx, cy);
+      if (hit && hit.type !== "player") {
+        const dmg = player.magic + randInt(mulberry32(seed + turn), 0, 2);
+        addLog(`Fireball scorches ${hit.name} for ${dmg}.`);
+        damage(hit, dmg);
+        setEntity({ ...player, mana: player.mana - 3 });
+        enemiesTurn();
+        return;
+      }
+      cx += dir.x;
+      cy += dir.y;
+    }
+    addLog("Your fireball fizzles into stone.");
+    setEntity({ ...player, mana: Math.max(0, player.mana - 1) });
+    enemiesTurn();
+  }
+
+  function actRest() {
+    const hp = Math.min(player.maxHp, player.hp + 2);
+    const mana = Math.min(player.maxMana, player.mana + 2);
+    setEntity({ ...player, hp, mana });
+    addLog("You bind wounds and whisper a prayer.");
+    setTurn((t) => t + 1);
+    enemiesTurn();
+  }
+
+  function resolveMelee(a, b) {
+    const hit = a.atk + randInt(mulberry32(seed + turn + a.id), 0, 2);
+    addLog(`${a.name} hits ${b.name} for ${hit}.`);
+    damage(b, hit);
+  }
+
+  function damage(target, amount) {
+    const nextHp = target.hp - amount;
+    if (target.type === "player") {
+      if (nextHp <= 0) {
+        setEntity({ ...target, hp: 0 });
+        setGameOver(true);
+        addLog("You fall. The night deepens.");
+      } else {
+        setEntity({ ...target, hp: nextHp });
+      }
+      return;
+    }
+
+    if (nextHp <= 0) {
+      removeEntity(target.id);
+      addLog(`${target.name} is slain.`);
+      // award xp & small mana on kill to encourage aggression
+      if (player) {
+        const xpGain = target.type === "dragon" ? 8 : 3;
+        const newXp = player.xp + xpGain;
+        const levelUp = newXp >= player.level * 10;
+        const pNext = { ...player, xp: newXp };
+        if (levelUp) {
+          pNext.level += 1;
+          pNext.maxHp += 3;
+          pNext.maxMana += 1;
+          pNext.hp = Math.min(pNext.maxHp, pNext.hp + 5);
+          pNext.mana = Math.min(pNext.maxMana, pNext.mana + 3);
+          addLog(`You grow stronger (Level ${pNext.level}).`);
+        }
+        setEntity(pNext);
+      }
+      checkVictory();
+    } else {
+      setEntity({ ...target, hp: nextHp });
+    }
+  }
+
+  function checkVictory() {
+    const anyDragons = Array.from(entities.values()).some((e) => e.type === "dragon");
+    const allVisited = kingdoms.every((k) => visited.has(key(k.x, k.y)));
+    if (!anyDragons && allVisited) {
+      setVictory(true);
+      addLog("Hope returns. The kingdoms ring their bells.");
+    }
+  }
+
+  function enemiesTurn() {
+    if (gameOver || victory) return;
+    const eList = Array.from(entities.values()).filter((e) => e.type !== "player");
+    for (const e of eList) {
+      if (!entities.has(e.id)) continue; // may have died earlier in this turn
+      const d = chebyshev(e, player);
+      if (d === 1) {
+        damage(player, e.atk + randInt(mulberry32(seed + turn + e.id), 0, 2));
+        continue;
+      }
+      const sight = 6;
+      if (manhattan(e, player) <= sight) {
+        const step = greedyStep(e, player);
+        const nx = e.x + step.x, ny = e.y + step.y;
+        if (!isBlocked(nx, ny)) moveEntity(e, nx, ny);
+      } else {
+        const dirs = Object.values(DIRS);
+        const dsel = dirs[randInt(mulberry32(seed + turn + e.id), 0, dirs.length - 1)];
+        const nx = e.x + dsel.x, ny = e.y + dsel.y;
+        if (!isBlocked(nx, ny)) moveEntity(e, nx, ny);
+      }
+    }
+    setTurn((t) => t + 1);
+    checkVictory();
+  }
+
+  function greedyStep(from, to) {
+    // avoid diagonal for clarity
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const cand = [];
+    if (Math.abs(dx) >= Math.abs(dy)) cand.push({ x: Math.sign(dx), y: 0 });
+    if (Math.abs(dy) >= Math.abs(dx)) cand.push({ x: 0, y: Math.sign(dy) });
+    for (const c of cand) {
+      const nx = from.x + c.x, ny = from.y + c.y;
+      if (inBounds(nx, ny) && PASSABLE.has(map[ny][nx]) && !getAt(nx, ny)) return c;
+    }
+    return { x: 0, y: 0 };
+  }
+
+  function moveEntity(ent, x, y) {
+    setEntities((prev) => {
+      const n = new Map(prev);
+      const cur = n.get(ent.id);
+      if (!cur) return n;
+      n.set(ent.id, { ...cur, x, y });
+      return n;
+    });
+  }
+
+  function newRun() {
+    setSeed(Math.floor((Math.random() * 1e9) % 2147483647));
+  }
+
+  // ======= Render =======
+  return (
+    <div
+      ref={containerRef}
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+      className="min-h-screen w-full bg-zinc-950 text-zinc-100 flex flex-col items-center justify-start p-4 gap-3"
+    >
+      <header className="w-full max-w-6xl flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <span className="text-2xl">🕯️</span>
+          <h1 className="text-xl md:text-2xl font-semibold tracking-wide">Shadows of Emberfell</h1>
+          <span className="text-sm opacity-70">Turn {turn}</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <select
+            className="bg-zinc-900 border border-zinc-700 rounded-xl px-3 py-2 text-sm"
+            value={klass}
+            onChange={(e) => setKlass(e.target.value)}
+            title="Class"
+          >
+            <option>Knight</option>
+            <option>Wizard</option>
+          </select>
+          <button
+            onClick={newRun}
+            className="px-3 py-2 rounded-xl bg-zinc-800 border border-zinc-700 hover:bg-zinc-700 text-sm"
+          >
+            New Run
+          </button>
+          <button
+            onClick={() => setShowHelp((v) => !v)}
+            className="px-3 py-2 rounded-xl bg-zinc-800 border border-zinc-700 hover:bg-zinc-700 text-sm"
+            title="Help"
+          >
+            ?
+          </button>
+        </div>
+      </header>
+
+      <main className="w-full max-w-6xl grid grid-cols-1 md:grid-cols-[auto_320px] gap-4">
+        {/* Map */}
+        <div className="rounded-2xl border border-zinc-800 bg-zinc-900 p-3 shadow-xl">
+          <div className="grid" style={{ gridTemplateColumns: `repeat(${W}, 28px)` }}>
+            {map.map((row, y) =>
+              row.map((t, x) => {
+                const ent = getAt(x, y);
+                const isPlayer = ent?.type === "player";
+                const visitedHere = visited.has(key(x, y));
+                return (
+                  <div
+                    key={key(x, y)}
+                    className={
+                      "relative select-none w-[28px] h-[28px] flex items-center justify-center text-sm " +
+                      (t === TILES.MOUNTAIN
+                        ? "text-zinc-500"
+                        : t === TILES.WATER
+                        ? "text-blue-400/70"
+                        : t === TILES.FOREST
+                        ? "text-emerald-400/80"
+                        : t === TILES.KINGDOM
+                        ? "text-yellow-300"
+                        : "text-zinc-500")
+                    }
+                    title={t === TILES.KINGDOM ? (visitedHere ? "Kingdom (blessed)" : "Kingdom (cursed)") : undefined}
+                  >
+                    <span className="opacity-70">{TILE_EMOJI[t]}</span>
+                    <AnimatePresence>
+                      {ent && (
+                        <motion.span
+                          layoutId={`ent-${ent.id}`}
+                          initial={{ scale: 0.7, opacity: 0 }}
+                          animate={{ scale: 1, opacity: 1 }}
+                          exit={{ scale: 0.7, opacity: 0 }}
+                          transition={{ type: "spring", stiffness: 300, damping: 20 }}
+                          className={
+                            "absolute inset-0 flex items-center justify-center text-[15px] " +
+                            (isPlayer ? "drop-shadow-[0_0_8px_rgba(255,255,255,.35)]" : "")
+                          }
+                        >
+                          {ent.symbol}
+                        </motion.span>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Sidebar */}
+        <aside className="rounded-2xl border border-zinc-800 bg-zinc-900 p-3 shadow-xl flex flex-col gap-3">
+          <section className="rounded-xl bg-zinc-950/50 p-3 border border-zinc-800">
+            <h2 className="font-semibold mb-2">{player?.name}</h2>
+            <Stat label="HP" value={player?.hp} max={player?.maxHp} color="bg-red-600" />
+            <Stat label="Mana" value={player?.mana} max={player?.maxMana} color="bg-indigo-600" />
+            <div className="text-xs opacity-80 mt-1">Lvl {player?.level} • ATK {player?.atk} • MAG {player?.magic} • XP {player?.xp}/{(player?.level ?? 1) * 10}</div>
+          </section>
+
+          <section className="rounded-xl bg-zinc-950/50 p-3 border border-zinc-800">
+            <h3 className="font-semibold mb-2">Quests</h3>
+            <ul className="text-sm list-disc list-inside space-y-1 opacity-90">
+              <li>
+                Visit kingdoms: {Array.from(visited).length}/{kingdoms.length}
+              </li>
+              <li>
+                Slay dragons: {Array.from(entities.values()).filter((e) => e.type === "dragon").length}/{DRAGONS}
+              </li>
+            </ul>
+          </section>
+
+          <section className="rounded-xl bg-zinc-950/50 p-3 border border-zinc-800">
+            <h3 className="font-semibold mb-2">Controls</h3>
+            <ul className="text-sm grid grid-cols-1 gap-1 opacity-90">
+              <li>Move: Arrows / WASD</li>
+              <li>Melee: Space</li>
+              <li>Fireball: F (uses facing)</li>
+              <li>Rest: R</li>
+              <li>Help/Lore: H or ?</li>
+            </ul>
+          </section>
+
+          <section className="rounded-xl bg-zinc-950/50 p-3 border border-zinc-800 min-h-[120px]">
+            <h3 className="font-semibold mb-2">Log</h3>
+            <div className="text-xs space-y-1 max-h-40 overflow-auto pr-1">
+              {log.map((l, i) => (
+                <div key={i} className="opacity-90">• {l}</div>
+              ))}
+            </div>
+          </section>
+
+          <div className="mt-auto flex items-center gap-2">
+            {gameOver && (
+              <span className="text-red-400 text-sm">You died. Press New Run.</span>
+            )}
+            {victory && (
+              <span className="text-emerald-400 text-sm">You restored Emberfell!</span>
+            )}
+          </div>
+        </aside>
+      </main>
+
+      {/* Help Modal */}
+      <AnimatePresence>
+        {showHelp && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setShowHelp(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.95 }}
+              animate={{ scale: 1 }}
+              exit={{ scale: 0.95 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-2xl bg-zinc-900 border border-zinc-800 rounded-2xl p-5 shadow-2xl"
+            >
+              <h2 className="text-xl font-semibold mb-3">Lore & How to Play</h2>
+              <p className="text-sm opacity-90 mb-3">
+                Dragons raze the kingdoms of Emberfell. As a <span className="font-semibold">{klass}</span>,
+                travel the land, visit <span className="font-semibold">🏰 kingdoms</span> to bless your journey,
+                and <span className="font-semibold">slay all 🐉 dragons</span>. When the bells ring in every kingdom, the night recedes.
+              </p>
+              <ul className="text-sm opacity-90 list-disc list-inside space-y-1 mb-4">
+                <li><span className="font-semibold">Movement</span>: Arrows / WASD.</li>
+                <li><span className="font-semibold">Melee</span>: Space hits adjacent foes. Prioritizes dragons.</li>
+                <li><span className="font-semibold">Fireball</span>: F casts in your last move direction. Costs 3 mana.</li>
+                <li><span className="font-semibold">Rest</span>: R restores a little HP & Mana.</li>
+                <li>Visiting a kingdom heals slightly. Level up by earning XP.</li>
+              </ul>
+              <div className="flex items-center justify-between">
+                <button
+                  onClick={() => setShowHelp(false)}
+                  className="px-4 py-2 rounded-xl bg-zinc-800 border border-zinc-700 hover:bg-zinc-700 text-sm"
+                >
+                  Begin
+                </button>
+                <button
+                  onClick={newRun}
+                  className="px-4 py-2 rounded-xl bg-zinc-800 border border-zinc-700 hover:bg-zinc-700 text-sm"
+                >
+                  New Seed
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <footer className="text-xs opacity-60 pt-1">© Emberfell — a tiny dark fantasy roguelite.</footer>
+    </div>
+  );
+}
+
+function Stat({ label, value = 0, max = 1, color = "bg-zinc-600" }) {
+  const pct = Math.max(0, Math.min(100, Math.round((value / max) * 100)));
+  return (
+    <div>
+      <div className="flex items-center justify-between text-xs mb-1">
+        <span className="opacity-80">{label}</span>
+        <span className="opacity-80">{value}/{max}</span>
+      </div>
+      <div className="h-2 bg-zinc-800 rounded-full overflow-hidden">
+        <div className={`h-full ${color}`} style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
