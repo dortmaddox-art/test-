@@ -1,0 +1,545 @@
+# Shadows of Emberfell — Full Source (Single‑File)
+
+**How to use**
+
+```bash
+npm i three @react-three/fiber @react-three/drei framer-motion
+# save the component below as src/DarkFantasyGame.jsx (or any route you mount)
+```
+
+---
+
+## `src/DarkFantasyGame.jsx`
+
+```jsx
+import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import { Canvas, useFrame } from "@react-three/fiber";
+import { OrbitControls, Html } from "@react-three/drei";
+import * as THREE from "three";
+
+// ================================================================
+// Shadows of Emberfell — PS2-style visuals + lightweight RPG
+// Single-file component: drop into a React app
+// ================================================================
+
+// ---------- Config ----------
+const W = 21; // grid width
+const H = 15; // grid height
+const DRAGONS = 3;
+const RAIDERS = 5;
+
+const START_HP = 20;
+const START_MANA = 10;
+const START_ATK = 4;
+const START_DEF = 1;
+const START_GOLD = 12;
+
+const LOG_SIZE = 8;
+
+const TILES = {
+  PLAIN: ".",
+  FOREST: "F",
+  MOUNTAIN: "M",
+  WATER: "W",
+  KINGDOM: "K",
+};
+const PASSABLE = new Set([TILES.PLAIN, TILES.FOREST, TILES.KINGDOM]);
+const TILE_NAMES = {
+  [TILES.PLAIN]: "Plain",
+  [TILES.FOREST]: "Forest",
+  [TILES.MOUNTAIN]: "Mountain",
+  [TILES.WATER]: "Water",
+  [TILES.KINGDOM]: "Kingdom",
+};
+
+// Items
+const ITEMS = {
+  POTION: "Potion",
+  ETHER: "Ether",
+  IRON_SWORD: "Iron Sword",
+  LEATHER_ARMOR: "Leather Armor",
+  DRAGON_SCALE: "Dragon Scale",
+};
+
+// Shop catalog
+const SHOP = [
+  { name: ITEMS.POTION, cost: 5, desc: "+8 HP" },
+  { name: ITEMS.ETHER, cost: 6, desc: "+6 Mana" },
+  { name: ITEMS.IRON_SWORD, cost: 18, desc: "+2 ATK (equip)" },
+  { name: ITEMS.LEATHER_ARMOR, cost: 14, desc: "+1 DEF (equip)" },
+];
+
+// ---------- RNG (seeded) ----------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t ^= t + Math.imul(t ^ t >>> 7, 61 | t);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function randInt(rng, min, max) { // inclusive
+  return Math.floor(rng() * (max - min + 1)) + min;
+}
+
+// ---------- Helpers ----------
+function inBounds(x, y) { return x >= 0 && x < W && y >= 0 && y < H; }
+function manhattan(a, b) { return Math.abs(a.x - b.x) + Math.abs(a.y - b.y); }
+function samePos(a, b) { return a.x === b.x && a.y === b.y; }
+
+// ---------- World generation ----------
+function genWorld(seed) {
+  const rng = mulberry32(seed);
+  const map = [];
+  for (let y = 0; y < H; y++) {
+    const row = [];
+    for (let x = 0; x < W; x++) {
+      const r = rng();
+      let t = TILES.PLAIN;
+      if (r < 0.12) t = TILES.WATER;
+      else if (r < 0.22) t = TILES.MOUNTAIN;
+      else if (r < 0.50) t = TILES.FOREST;
+      row.push(t);
+    }
+    map.push(row);
+  }
+  // place 2-3 kingdoms in passable spots
+  let kingdoms = 0, safety = 0;
+  while (kingdoms < 3 && safety++ < 999) {
+    const x = randInt(rng, 1, W - 2), y = randInt(rng, 1, H - 2);
+    if (PASSABLE.has(map[y][x])) { map[y][x] = TILES.KINGDOM; kingdoms++; }
+  }
+  // ensure spawn passable
+  if (!PASSABLE.has(map[1][1])) map[1][1] = TILES.PLAIN;
+  return { map, seed };
+}
+
+// ---------- Entities ----------
+function makePlayer() {
+  return {
+    type: "player",
+    name: "Knight",
+    x: 1, y: 1,
+    hp: START_HP, maxHp: START_HP,
+    mana: START_MANA, maxMana: START_MANA,
+    atk: START_ATK, def: START_DEF,
+    gold: START_GOLD,
+    inv: { [ITEMS.POTION]: 1, [ITEMS.ETHER]: 1 },
+    equip: { weapon: null, armor: null },
+  };
+}
+function makeDragon(id, x, y) {
+  return { id, type: "dragon", name: "Ancient Dragon", x, y, hp: 26, maxHp: 26, atk: 7, def: 2, gold: 8 };
+}
+function makeRaider(id, x, y) {
+  return { id, type: "raider", name: "Corrupted Knight", x, y, hp: 12, maxHp: 12, atk: 4, def: 1, gold: 4 };
+}
+
+// ---------- Game Core ----------
+function useGameCore() {
+  const [seed] = useState(() => Math.floor(Date.now() % 1e9));
+  const rng = useMemo(() => mulberry32(seed), [seed]);
+  const [world] = useState(() => genWorld(seed));
+  const [player, setPlayer] = useState(makePlayer);
+  const [enemies, setEnemies] = useState(() => spawnEnemies(world.map, rng));
+  const [log, setLog] = useState([`A hush falls over the ${TILE_NAMES[world.map[player.y][player.x]]}.`]);
+  const [shopOpen, setShopOpen] = useState(false);
+  const [invOpen, setInvOpen] = useState(false);
+  const [pxSettings, setPxSettings] = useState({ fog: true, toon: true, pixelated: true });
+  const [gameOver, setGameOver] = useState(false);
+
+  function pushLog(s) {
+    setLog((L) => [s, ...L].slice(0, LOG_SIZE));
+  }
+
+  function applyEquipmentStats(p) {
+    let atk = START_ATK, def = START_DEF;
+    if (p.equip.weapon === ITEMS.IRON_SWORD) atk += 2;
+    if (p.equip.armor === ITEMS.LEATHER_ARMOR) def += 1;
+    return { ...p, atk, def };
+  }
+
+  function tryMove(dx, dy) {
+    if (gameOver || shopOpen) return;
+    setPlayer((p) => {
+      const nx = p.x + dx, ny = p.y + dy;
+      if (!inBounds(nx, ny)) return p;
+      const tile = world.map[ny][nx];
+      if (!PASSABLE.has(tile)) return p;
+      const thereIsEnemy = enemies.some((e) => e.x === nx && e.y === ny);
+      if (thereIsEnemy) return p; // cannot move into enemy tile
+      return { ...p, x: nx, y: ny };
+    });
+    // after moving, enemies act
+    enemyTurn();
+  }
+
+  function attack() {
+    if (gameOver || shopOpen) return;
+    const target = enemies.find((e) => manhattan(e, player) === 1);
+    if (!target) { pushLog("No enemy in range."); return; }
+    const dmg = Math.max(0, applyEquipmentStats(player).atk - target.def);
+    setEnemies((arr) => arr.map((e) => e.id === target.id ? { ...e, hp: e.hp - Math.max(1, dmg) } : e));
+    pushLog(`You strike the ${target.name}.`);
+    // deaths + drops
+    setEnemies((arr) => {
+      let anyDead = false;
+      let goldGain = 0;
+      let newArr = arr.filter((e) => {
+        if (e.hp <= 0) { anyDead = true; goldGain += e.gold; return false; }
+        return true;
+      });
+      if (anyDead) {
+        // drop chance for dragon scale; guarantee on first dragon kill of the run
+        let gotScale = false;
+        if (arr.some((e) => e.type === "dragon" && e.hp <= 0)) {
+          gotScale = rng() < 0.25 || !hasEverKilledDragon.current;
+          if (!hasEverKilledDragon.current) hasEverKilledDragon.current = true;
+        }
+        setPlayer((p) => {
+          const inv = { ...p.inv };
+          if (gotScale) inv[ITEMS.DRAGON_SCALE] = (inv[ITEMS.DRAGON_SCALE] || 0) + 1;
+          pushLog(`Enemy defeated! +${goldGain} gold${gotScale ? ", +Dragon Scale" : ""}.`);
+          return { ...p, gold: p.gold + goldGain, inv };
+        });
+      }
+      return newArr;
+    });
+    // enemy retaliation turn
+    enemyTurn();
+  }
+
+  function enemyTurn() {
+    setEnemies((arr) => {
+      const order = [...arr].sort((a, b) => manhattan(a, player) - manhattan(b, player));
+      let P = player;
+      for (const e of order) {
+        if (manhattan(e, P) === 1) {
+          const dmg = Math.max(0, e.atk - applyEquipmentStats(P).def);
+          P = { ...P, hp: P.hp - Math.max(1, dmg) };
+        } else {
+          // greedy step toward player if passable
+          const dx = Math.sign(P.x - e.x);
+          const dy = Math.sign(P.y - e.y);
+          let moved = false;
+          for (const step of [ {x: e.x + dx, y: e.y}, {x: e.x, y: e.y + dy} ]) {
+            if (!moved && inBounds(step.x, step.y) && PASSABLE.has(world.map[step.y][step.x]) && !willCollide(step.x, step.y, order)) {
+              e.x = step.x; e.y = step.y; moved = true;
+            }
+          }
+        }
+      }
+      setPlayer(P);
+      if (P.hp <= 0) setGameOver(true);
+      return [...order];
+    });
+  }
+
+  function willCollide(x, y, movingSet) {
+    // prevent two enemies stacking and avoid player position
+    if (player.x === x && player.y === y) return true;
+    return movingSet.some((e) => e.x === x && e.y === y);
+  }
+
+  const hasEverKilledDragon = useRef(false);
+
+  // Shop / Inventory
+  function onInteract() {
+    if (gameOver) return;
+    const tile = world.map[player.y][player.x];
+    if (tile === TILES.KINGDOM) {
+      setShopOpen((v) => !v);
+    } else {
+      pushLog("Nothing to interact with here.");
+    }
+  }
+
+  function buy(item) {
+    if (!shopOpen) return;
+    setPlayer((p) => {
+      if (p.gold < item.cost) { pushLog("Not enough gold."); return p; }
+      const inv = { ...p.inv };
+      inv[item.name] = (inv[item.name] || 0) + 1;
+      pushLog(`Bought ${item.name}.`);
+      return { ...p, gold: p.gold - item.cost, inv };
+    });
+  }
+
+  function useItem(name) {
+    setPlayer((p) => {
+      const count = p.inv[name] || 0;
+      if (count <= 0) { pushLog(`No ${name} left.`); return p; }
+      const inv = { ...p.inv, [name]: count - 1 };
+      let next = { ...p, inv };
+      if (name === ITEMS.POTION) {
+        next.hp = Math.min(p.maxHp, p.hp + 8);
+        pushLog("You drink a Potion (+8 HP).");
+      } else if (name === ITEMS.ETHER) {
+        next.mana = Math.min(p.maxMana, p.mana + 6);
+        pushLog("You drink an Ether (+6 Mana).");
+      }
+      return next;
+    });
+  }
+
+  function equipItem(slot, name) {
+    setPlayer((p) => {
+      if (name === ITEMS.IRON_SWORD) {
+        const next = { ...p, equip: { ...p.equip, weapon: ITEMS.IRON_SWORD } };
+        pushLog("Equipped Iron Sword (+2 ATK).");
+        return applyEquipmentStats(next);
+      } else if (name === ITEMS.LEATHER_ARMOR) {
+        const next = { ...p, equip: { ...p.equip, armor: ITEMS.LEATHER_ARMOR } };
+        pushLog("Equipped Leather Armor (+1 DEF).");
+        return applyEquipmentStats(next);
+      }
+      return p;
+    });
+  }
+
+  // Input
+  const onKey = useCallback((e) => {
+    const k = e.key.toLowerCase();
+    if (k === "arrowup" || k === "w") tryMove(0, -1);
+    else if (k === "arrowdown" || k === "s") tryMove(0, 1);
+    else if (k === "arrowleft" || k === "a") tryMove(-1, 0);
+    else if (k === "arrowright" || k === "d") tryMove(1, 0);
+    else if (k === " ") attack();
+    else if (k === "e") onInteract();
+    else if (k === "i") setInvOpen((v) => !v);
+    else if (k === "p") useItem(ITEMS.POTION);
+    else if (k === "f") setPxSettings((s) => ({ ...s, fog: !s.fog }));
+    else if (k === "t") setPxSettings((s) => ({ ...s, pixelated: !s.pixelated }));
+    else if (k === "g") setPxSettings((s) => ({ ...s, toon: !s.toon }));
+    else if (k === "escape") { setShopOpen(false); setInvOpen(false); }
+  }, [attack, onInteract, tryMove]);
+
+  useEffect(() => {
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onKey]);
+
+  return {
+    world, player, enemies, setEnemies,
+    shopOpen, setShopOpen, buy,
+    invOpen, setInvOpen, useItem, equipItem,
+    log, pushLog, gameOver, setGameOver,
+    pxSettings, setPxSettings,
+  };
+}
+
+function spawnEnemies(map, rng) {
+  const list = [];
+  let id = 1, safety = 0;
+  function placeOne(factory) {
+    while (safety++ < 4000) {
+      const x = randInt(rng, 0, W - 1), y = randInt(rng, 0, H - 1);
+      if (!PASSABLE.has(map[y][x])) continue;
+      if (x === 1 && y === 1) continue;
+      if (list.some((e) => e.x === x && e.y === y)) continue;
+      list.push(factory(id++, x, y));
+      return;
+    }
+  }
+  for (let i = 0; i < DRAGONS; i++) placeOne(makeDragon);
+  for (let i = 0; i < RAIDERS; i++) placeOne(makeRaider);
+  return list;
+}
+
+// ---------- 3D Scene ----------
+function World3D({ world, enemies, player, settings }) {
+  const { map } = world;
+  // Colors by tile
+  const colors = useMemo(() => ({
+    [TILES.PLAIN]: new THREE.Color("#8d8b6f"),
+    [TILES.FOREST]: new THREE.Color("#476b4b"),
+    [TILES.MOUNTAIN]: new THREE.Color("#6f6f7a"),
+    [TILES.WATER]: new THREE.Color("#406d8c"),
+    [TILES.KINGDOM]: new THREE.Color("#b39a5e"),
+  }), []);
+
+  // Geometry/materials
+  const box = useMemo(() => new THREE.BoxGeometry(1, 0.5, 1), []);
+  const mat = useMemo(() => {
+    const m = settings.toon ? new THREE.MeshToonMaterial({ dithering: true }) : new THREE.MeshLambertMaterial({ dithering: true });
+    m.needsUpdate = true;
+    return m;
+  }, [settings.toon]);
+
+  // Fog toggle
+  const sceneRef = useRef();
+  useFrame(({ scene }) => {
+    if (!sceneRef.current) sceneRef.current = scene;
+    scene.fog = settings.fog ? new THREE.FogExp2(0x1a1a1a, 0.08) : null;
+  });
+
+  // Pixelation hint via CSS: parent can set image-rendering
+  const scale = 1; // world scale
+
+  return (
+    <group position={[-W / 2, 0, -H / 2]}>
+      {/* Ground tiles */}
+      {map.flatMap((row, y) => row.map((t, x) => (
+        <mesh key={`t-${x}-${y}`} position={[x * scale, 0, y * scale]} geometry={box}>
+          <primitive object={mat} attach="material" color={colors[t] || colors[TILES.PLAIN]} />
+        </mesh>
+      )))}
+
+      {/* Player */}
+      <LowPolyPawn x={player.x} y={player.y} color="#d2c28f" label="You" />
+
+      {/* Enemies */}
+      {enemies.map((e) => (
+        <LowPolyPawn key={e.id} x={e.x} y={e.y} color={e.type === 'dragon' ? '#803f3f' : '#444b6e'} label={e.type} />
+      ))}
+    </group>
+  );
+}
+
+function LowPolyPawn({ x, y, color = "#cccccc", label }) {
+  const geom = useMemo(() => new THREE.ConeGeometry(0.35, 0.8, 6), []); // low-poly
+  const mat = useMemo(() => new THREE.MeshToonMaterial({ color, dithering: true }), [color]);
+  return (
+    <group position={[x, 0.5, y]}>
+      <mesh geometry={geom} material={mat} castShadow>
+        <Html center distanceFactor={12} style={{ pointerEvents: "none", userSelect: "none" }}>
+          <div style={{ fontSize: 10, color: "#eee", textShadow: "0 1px 2px #000" }}>{label}</div>
+        </Html>
+      </mesh>
+    </group>
+  );
+}
+
+// ---------- UI Layer ----------
+function HUD({ player, log, onUsePotion, onOpenInv, settings, setSettings }) {
+  return (
+    <div style={{ position: "absolute", top: 12, left: 12, color: "#eee", fontFamily: "ui-sans-serif, system-ui" }}>
+      <div style={{ background: "rgba(0,0,0,0.45)", padding: 8, borderRadius: 8, backdropFilter: "blur(2px)" }}>
+        <div><b>HP</b> {player.hp}/{player.maxHp} &nbsp; <b>Mana</b> {player.mana}/{player.maxMana}</div>
+        <div><b>ATK</b> {player.atk} &nbsp; <b>DEF</b> {player.def} &nbsp; <b>Gold</b> {player.gold}</div>
+        <div style={{ marginTop: 6, opacity: 0.9 }}>Controls: WASD/Arrows move • Space attack • E interact • I inventory • P quick potion • F/G/T visuals</div>
+        <div style={{ marginTop: 6 }}>
+          <label style={{ marginRight: 10 }}><input type="checkbox" checked={settings.fog} onChange={() => setSettings(s => ({...s, fog: !s.fog}))}/> Fog</label>
+          <label style={{ marginRight: 10 }}><input type="checkbox" checked={settings.toon} onChange={() => setSettings(s => ({...s, toon: !s.toon}))}/> Toon</label>
+          <label style={{ marginRight: 10 }}><input type="checkbox" checked={settings.pixelated} onChange={() => setSettings(s => ({...s, pixelated: !s.pixelated}))}/> Pixelate</label>
+          <button onClick={onUsePotion} style={btn}>Use Potion</button>
+          <button onClick={onOpenInv} style={btn}>Inventory</button>
+        </div>
+      </div>
+
+      <div style={{ marginTop: 8, maxWidth: 420, background: "rgba(0,0,0,0.45)", padding: 8, borderRadius: 8 }}>
+        {log.map((l, i) => <div key={i} style={{ opacity: i ? 0.85 : 1 }}>• {l}</div>)}
+      </div>
+    </div>
+  );
+}
+
+const btn = { marginLeft: 8, padding: "4px 8px", background: "#30323d", color: "#eee", border: "1px solid #555", borderRadius: 6 };
+
+function Shop({ open, onClose, catalog, onBuy, gold }) {
+  if (!open) return null;
+  return (
+    <div style={modalWrap}>
+      <div style={modalCard}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <h3>Kingdom Shop</h3>
+          <button onClick={onClose} style={btn}>Close</button>
+        </div>
+        <div style={{ margin: "8px 0 12px" }}>Gold: {gold}</div>
+        {catalog.map((it) => (
+          <div key={it.name} style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", borderBottom: "1px dashed #444" }}>
+            <div>
+              <div><b>{it.name}</b> — {it.desc}</div>
+              <div style={{ opacity: 0.8 }}>Cost: {it.cost}</div>
+            </div>
+            <button onClick={() => onBuy(it)} style={btn}>Buy</button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Inventory({ open, onClose, player, onUse, onEquip }) {
+  if (!open) return null;
+  const entries = Object.entries(player.inv);
+  return (
+    <div style={modalWrap}>
+      <div style={modalCard}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <h3>Inventory</h3>
+          <button onClick={onClose} style={btn}>Close</button>
+        </div>
+        <div style={{ marginBottom: 8 }}>Weapon: {player.equip.weapon || "(none)"} • Armor: {player.equip.armor || "(none)"}</div>
+        {entries.length === 0 && <div>(empty)</div>}
+        {entries.map(([name, count]) => (
+          <div key={name} style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", borderBottom: "1px dashed #444" }}>
+            <div><b>{name}</b> × {count}</div>
+            <div>
+              {(name === ITEMS.POTION || name === ITEMS.ETHER) && <button onClick={() => onUse(name)} style={btn}>Use</button>}
+              {name === ITEMS.IRON_SWORD && <button onClick={() => onEquip("weapon", ITEMS.IRON_SWORD)} style={btn}>Equip</button>}
+              {name === ITEMS.LEATHER_ARMOR && <button onClick={() => onEquip("armor", ITEMS.LEATHER_ARMOR)} style={btn}>Equip</button>}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const modalWrap = { position: "absolute", inset: 0, display: "grid", placeItems: "center", background: "rgba(0,0,0,0.45)" };
+const modalCard = { width: 520, maxWidth: "92vw", background: "#1d1f24", color: "#eee", border: "1px solid #444", borderRadius: 12, padding: 12, boxShadow: "0 10px 32px rgba(0,0,0,0.45)" };
+
+// ---------- Main Component ----------
+export default function DarkFantasyGame() {
+  const core = useGameCore();
+  const { world, player, enemies, setEnemies, log, shopOpen, setShopOpen, buy, invOpen, setInvOpen, useItem, equipItem, gameOver, setGameOver, pxSettings, setPxSettings } = core;
+
+  return (
+    <div style={{ height: "100vh", width: "100vw", background: "#0e0e0f" }}>
+      <Canvas shadows gl={{ antialias: false }} dpr={pxSettings.pixelated ? [0.75, 0.9] : [1, 1.5]}
+              style={{ imageRendering: pxSettings.pixelated ? "pixelated" : "auto" }}>
+        <ambientLight intensity={0.3} />
+        <directionalLight position={[10, 12, 6]} intensity={1.1} castShadow shadow-mapSize-width={512} shadow-mapSize-height={512} />
+        <World3D world={world} enemies={enemies} player={player} settings={pxSettings} />
+        <OrbitControls minDistance={6} maxDistance={24} target={[0, 0, 0]} enablePan={false} />
+      </Canvas>
+
+      <HUD
+        player={player}
+        log={log}
+        onUsePotion={() => useItem(ITEMS.POTION)}
+        onOpenInv={() => setInvOpen(true)}
+        settings={pxSettings}
+        setSettings={setPxSettings}
+      />
+
+      <Shop open={shopOpen} onClose={() => setShopOpen(false)} catalog={SHOP} onBuy={buy} gold={player.gold} />
+      <Inventory open={invOpen} onClose={() => setInvOpen(false)} player={player} onUse={useItem} onEquip={equipItem} />
+
+      {gameOver && (
+        <div style={modalWrap}>
+          <div style={modalCard}>
+            <h2>You have fallen…</h2>
+            <div style={{ margin: "8px 0 12px" }}>A new run will be seeded.</div>
+            <button style={btn} onClick={() => window.location.reload()}>Restart</button>
+          </div>
+        </div>
+      )}
+
+      {/* Footer hint */}
+      <div style={{ position: "absolute", right: 10, bottom: 8, color: "#777", fontSize: 12 }}>v0.1 • PS2‑style prototype</div>
+    </div>
+  );
+}
+```
+
+---
+
+### Notes
+
+* **Pixelation** without post-processing is approximated by reducing DPR and using CSS `image-rendering: pixelated`. For heavier effects, introduce a post chain later.
+* Geometry is deliberately simple (cones/boxes) to evoke a PS2/low‑poly look. Swap with decimated assets as desired.
+* Enemy movement is greedy (no A\* yet). Replace with real pathfinding in a later patch.
+* Save/load not implemented in this single‑file minimal patch.
